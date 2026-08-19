@@ -1,0 +1,50 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and local tooling
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# Build and packaging artifacts
+build/
+dist/
+*.egg-info/
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Secrets and machine-specific credentials
+*.pem
+*.key
+id_rsa
+id_ed25519
+credentials*.json
+service-account*.json
+
+# Generated runtime output; retain only deliberately curated examples
+runs/
+outputs/
+logs/
+artifacts/
+checkpoints/
+models/
+
+# Local data files (store large datasets outside Git or use Git LFS)
+data/raw/
+
+# Large benchmark corpus (about 1.6 GB; keep on the Linux server or object storage)
+benchmarks/
