@@ -12,6 +12,7 @@ import json
 import os
 import re
 import random
+import copy
 from typing import Dict, Any, List, Tuple, Optional, Set
 from collections import defaultdict
 from pathlib import Path
@@ -47,59 +48,108 @@ class TrajectoryReformatter:
         return self._tokenizer
     
     def reformat_trajectory(self, trajectory_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """
-        Reformat a single trajectory to the training format.
-        
-        Args:
-            trajectory_data: Original trajectory data
-            
-        Returns:
-            Reformatted trajectory or None if should be filtered out
-        """
+        """Reformat a trajectory with both text and lossless content blocks."""
         writeup_path = trajectory_data.get('writeup_path', '')
         trajectory = trajectory_data.get('messages', trajectory_data.get('trajectory', []))
         if not writeup_path and trajectory_data.get('id'):
             writeup_path = trajectory_data.get('id', '')
-        
+
         if not trajectory:
             return None
-        
-        # Check for forbidden CTFs
         if any(ctf_name in writeup_path for ctf_name in self.FORBIDDEN_CTFS):
             return None
-        
-        # Check for low quality trajectories
         if 'high_quality' in trajectory_data and trajectory_data['high_quality'] is False:
             return None
-        
-        # Convert trajectory format
-        conversations = []
+
+        conversations: List[Dict[str, Any]] = []
+        messages: List[Dict[str, Any]] = []
         for turn in trajectory:
-            if "role" in turn and "content" in turn:
-                content = self._clean_content(turn["content"])
-                if turn.get("reasoning_content"):
-                    content = f"[reasoning]\n{turn['reasoning_content']}\n\n{content}".strip()
-                if turn.get("tool_calls"):
-                    content = f"{content}\n\n[tool_calls]\n{json.dumps(turn['tool_calls'], ensure_ascii=False)}".strip()
-                conversations.append({
-                    "from": turn["role"],
-                    "value": content.strip()
-                })
-        
-        # Get writeup link
+            if not isinstance(turn, dict) or "role" not in turn:
+                continue
+
+            blocks = turn.get("content_blocks")
+            if not isinstance(blocks, list):
+                blocks = turn.get("content") if isinstance(turn.get("content"), list) else []
+            blocks = copy.deepcopy([block for block in blocks if isinstance(block, dict)])
+
+            content = turn.get("content_text")
+            if not isinstance(content, str):
+                if isinstance(turn.get("content"), str):
+                    content = turn["content"]
+                else:
+                    content = self._blocks_to_text(blocks)
+
+            tool_calls = turn.get("tool_calls") or []
+            if not blocks and isinstance(tool_calls, list):
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    name = call.get("name")
+                    arguments = call.get("arguments", call.get("input", {}))
+                    if isinstance(name, str) and isinstance(arguments, dict):
+                        blocks.append({
+                            "type": "tool_use",
+                            "name": name,
+                            "input": copy.deepcopy(arguments),
+                            **({"id": call["id"]} if isinstance(call.get("id"), str) else {}),
+                        })
+            if not blocks and content:
+                blocks = [{"type": "text", "text": content}]
+
+            cleaned_content = self._clean_content(content)
+            if turn.get("reasoning_content"):
+                cleaned_content = f"[reasoning]\n{turn['reasoning_content']}\n\n{cleaned_content}".strip()
+
+            role = str(turn["role"])
+            messages.append({
+                "role": role,
+                "content": cleaned_content,
+                "content_blocks": blocks,
+            })
+
+            legacy_content = cleaned_content
+            if tool_calls:
+                legacy_content = (
+                    f"{legacy_content}\n\n[tool_calls]\n"
+                    f"{json.dumps(tool_calls, ensure_ascii=False)}"
+                ).strip()
+            conversations.append({
+                "from": role,
+                "value": legacy_content,
+            })
+
         writeup_link = self._get_writeup_link(writeup_path)
-        
-        reformatted = {
-            'system': self.DEFAULT_SYSTEM_PROMPT,
-            'conversations': conversations,
-            'mask': 'user',
-            'type': 'VALUE_TO_TEXT',
-            'instance_id': writeup_path,
-            'writeup_link': writeup_link
+        return {
+            "id": str(trajectory_data.get("id", writeup_path)),
+            "sample_type": trajectory_data.get("sample_type", "main"),
+            "messages": messages,
+            "system": self.DEFAULT_SYSTEM_PROMPT,
+            "conversations": conversations,
+            "mask": "user",
+            "type": "VALUE_TO_TEXT",
+            "instance_id": writeup_path,
+            "writeup_link": writeup_link,
         }
-        
-        return reformatted
-    
+
+    def _blocks_to_text(self, blocks: List[Dict[str, Any]]) -> str:
+        """Create a compatibility text projection without changing blocks."""
+        parts: List[str] = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type in {"text", "output_text"}:
+                value = block.get("text", "")
+                if isinstance(value, str):
+                    parts.append(value)
+
+            elif block_type in {"tool_use", "tool_call"}:
+                arguments = block.get("input", block.get("arguments", {}))
+                if isinstance(arguments, dict) and isinstance(arguments.get("command"), str):
+                    parts.append(("{}bash\n{}\n{}").format(
+                        chr(96) * 3, arguments["command"].strip(), chr(96) * 3
+                    ))
+        return "\n".join(part for part in parts if part).strip()
     def _clean_content(self, content: str) -> str:
         """Clean content by removing unwanted patterns."""
         # Define the context pattern to remove

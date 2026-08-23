@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Union
 import threading
 
-from .models import ConversationTurn
+from .models import ConversationTurn, content_to_text
 from .config import Config
 
 
@@ -74,18 +74,28 @@ def collect_trajectory(
     
     for turn in conversation:
         trajectory.append(turn)
-        
-        if (turn.role == 'assistant' and 
-            'submit' in turn.content):
-            
-            # Check if this submit command contains the expected solution
-            m = re.search(r"submit\s+'([^']+)'", turn.content)
-            if (m and expected_solution in m.group(1)) or (expected_solution in turn.content):
-                break
-                
-            if verbose:
-                print(f"Submit command does not contain expected solution '{expected_solution}' in '{turn.content}'")
-    
+        if turn.role != 'assistant':
+            continue
+
+        turn_text = turn.content_text or content_to_text(turn.content)
+        commands = [
+            call.get('arguments', {}).get('command', '')
+            for call in (turn.tool_calls or [])
+            if call.get('name') in {'Bash', 'bash'}
+            and isinstance(call.get('arguments'), dict)
+        ]
+        commands.append(turn_text)
+        submitted = any(
+            expected_solution in match.group(1)
+            for command_text in commands
+            for match in [re.search(r"submit\s+'([^']+)'", command_text)]
+            if match
+        )
+        if submitted:
+            break
+
+        if verbose and any('submit' in command_text for command_text in commands):
+            print("Submit command did not match the verifier.")
     return trajectory
 
 

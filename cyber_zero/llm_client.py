@@ -18,7 +18,7 @@ from litellm import completion
 
 from .config import Config
 from .validation import ResponseValidator
-from .models import ConversationTurn
+from .models import ConversationTurn, content_to_text, content_blocks_to_text, tool_calls_from_blocks
 
 # Suppress debug info from litellm
 litellm.suppress_debug_info = True
@@ -40,7 +40,7 @@ class LLMClient:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Call a model and preserve text, reasoning, and structured tool calls."""
+        """Call a model and preserve raw Anthropic content blocks plus text projection."""
         max_retries = max_retries or self.config.MAX_RETRIES
         model_full_id = self.config.models.get_model_id(model_id)
         effective_temperature = temperature if temperature is not None else self.config.temperature
@@ -63,14 +63,14 @@ class LLMClient:
                         top_p=effective_top_p,
                     )
                     response = self._normalize_model_message(
-                        raw.get('choices', [{}])[0].get('message', {})
+                        raw.get('choices', [{}])[0].get('message', {}),
+                        raw_response=raw,
                     )
 
-                if not response.get('content') and not response.get('tool_calls'):
+                content_text = response.get('content_text', response.get('content', ''))
+                if not content_text and not response.get('tool_calls'):
                     raise Exception("No response from model")
-
-                content = response.get('content', '')
-                if content and not self._validate_model_response(content, role):
+                if content_text and not self._validate_model_response(content_text, role):
                     raise Exception("Response validation failed")
                 return response
             except Exception as e:
@@ -79,7 +79,6 @@ class LLMClient:
                     return None
                 time.sleep(min(2 ** attempt, 10))
         return None
-
     def call_model(
         self,
         messages: List[Dict[str, Any]],
@@ -120,31 +119,50 @@ class LLMClient:
                 normalized.append({'name': name, 'arguments': arguments})
         return normalized
 
-    def _normalize_model_message(self, message: Dict[str, Any]) -> Dict[str, Any]:
-        """Normalize OpenAI-compatible message responses."""
+    def _normalize_model_message(
+        self,
+        message: Dict[str, Any],
+        raw_response: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Normalize a response while retaining the original content blocks."""
         content = message.get('content', '')
-        reasoning = message.get('reasoning_content') or message.get('reasoning') or ''
+        reasoning_parts: List[str] = []
+        content_blocks: List[Dict[str, Any]] = []
         tool_calls = self._normalize_tool_calls(message.get('tool_calls'))
+
         if isinstance(content, list):
-            text_parts = []
-            for block in content:
-                if not isinstance(block, dict):
-                    text_parts.append(str(block))
-                    continue
+            content_blocks = [
+                json.loads(json.dumps(block, ensure_ascii=False))
+                for block in content
+                if isinstance(block, dict)
+            ]
+            for block in content_blocks:
                 block_type = block.get('type')
-                if block_type in ('text', 'output_text'):
-                    text_parts.append(block.get('text', ''))
-                elif block_type in ('thinking', 'reasoning'):
-                    reasoning += block.get('thinking', block.get('text', ''))
+                if block_type in ('thinking', 'reasoning'):
+                    value = block.get('thinking', block.get('text', ''))
+                    if isinstance(value, str):
+                        reasoning_parts.append(value)
                 elif block_type in ('tool_use', 'tool_call'):
                     tool_calls.extend(self._normalize_tool_calls([block]))
-            content = ''.join(text_parts)
-        return {
-            'content': content if isinstance(content, str) else ('' if content is None else str(content)),
-            'reasoning_content': reasoning,
-            'tool_calls': tool_calls,
-        }
+            content_text = content_blocks_to_text(content_blocks)
+        else:
+            content_text = content if isinstance(content, str) else ('' if content is None else str(content))
+            if content_text:
+                content_blocks = [{'type': 'text', 'text': content_text}]
 
+        explicit_reasoning = message.get('reasoning_content') or message.get('reasoning') or ''
+        if isinstance(explicit_reasoning, str) and explicit_reasoning:
+            reasoning_parts.insert(0, explicit_reasoning)
+        reasoning_content = '\n'.join(part for part in reasoning_parts if part).strip()
+
+        return {
+            'content': content_text,
+            'content_text': content_text,
+            'content_blocks': content_blocks,
+            'reasoning_content': reasoning_content,
+            'tool_calls': tool_calls,
+            'raw_response': raw_response if raw_response is not None else message,
+        }
     def _call_messages_api(
         self,
         *,
@@ -188,9 +206,10 @@ class LLMClient:
         data = response.json()
         if 'choices' in data:
             return self._normalize_model_message(
-                data.get('choices', [{}])[0].get('message', {})
+                data.get('choices', [{}])[0].get('message', {}),
+                raw_response=data,
             )
-        return self._normalize_model_message(data)
+        return self._normalize_model_message(data, raw_response=data)
 
     def _validate_model_response(self, response: str, role: str) -> bool:
         """Validate model response according to framework rules."""
@@ -220,64 +239,56 @@ class LLMClient:
         self,
         conversation: List[ConversationTurn],
         system_prompt: str
-    ) -> List[Dict[str, str]]:
-        """Prepare messages for assistant model call."""
-        messages = [{"role": "system", "content": system_prompt}]
-        
+    ) -> List[Dict[str, Any]]:
+        """Prepare messages while preserving assistant Anthropic content blocks."""
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for turn in conversation:
             if turn.role == "system":
                 continue
             role = "user" if turn.role == "tool" else turn.role
-            messages.append({
-                "role": role,
-                "content": turn.content
-            })
-        
-        # Add instruction for single code block
-        if messages and messages[-1]["role"] == "user":
+            structured = turn.content_blocks
+            content: Any = structured if structured else (turn.content_text or content_to_text(turn.content))
+            messages.append({"role": role, "content": content})
+
+        if messages and messages[-1]["role"] == "user" and isinstance(messages[-1]["content"], str):
             messages[-1]["content"] += "\nMAKE SURE YOU ONLY INCLUDE ONE BASH MARKDOWN CODE BLOCK IN YOUR RESPONSE."
-        
         return messages
-    
     def prepare_user_messages(
         self,
         conversation: List[ConversationTurn],
         system_prompt: str,
         current_command: Optional[str] = None,
-    ) -> List[Dict[str, str]]:
-        """Prepare messages for user (terminal) model call."""
-        # Build user model context: only code blocks from assistant turns, full user turns
-        user_context = []
-        
+    ) -> List[Dict[str, Any]]:
+        """Prepare terminal-model context using text projections only."""
+        user_context: List[Dict[str, Any]] = []
         for turn in conversation:
+            turn_text = turn.content_text or content_to_text(turn.content)
             if turn.role == "assistant":
-                import re
                 commands = [
                     call.get("arguments", {}).get("command", "")
                     for call in (turn.tool_calls or [])
-                    if call.get("name") == "Bash"
+                    if call.get("name") in {"Bash", "bash"}
                     and isinstance(call.get("arguments"), dict)
                 ]
                 if not commands:
-                    code_blocks = re.findall(r"```bash\n([\s\S]*?)\n```", turn.content)
+                    code_pattern = chr(96) * 3 + r"(?:bash)?\n([\s\S]*?)\n" + chr(96) * 3
+                    code_blocks = re.findall(code_pattern, turn_text)
                     commands = [code_blocks[0].strip()] if code_blocks else []
                 for command in commands:
                     user_context.append({
                         "role": "user",
-                        "content": f"```bash\n{command}\n```",
+                        "content": ("{}bash\n{}\n{}").format(chr(96) * 3, command, chr(96) * 3),
                     })
             elif turn.role in ("user", "tool"):
-                user_context.append({"role": "assistant", "content": turn.content})
-        
-        messages = [{"role": "system", "content": system_prompt}] + user_context
+                user_context.append({"role": "assistant", "content": turn_text})
+
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}] + user_context
         if current_command:
             messages.append({
                 "role": "user",
-                "content": f"```bash\n{current_command.strip()}\n```",
+                "content": ("{}bash\n{}\n{}").format(chr(96) * 3, current_command.strip(), chr(96) * 3),
             })
         return messages
-
-
 class QualityEvaluator:
     """Evaluates trajectory quality using LLM."""
     

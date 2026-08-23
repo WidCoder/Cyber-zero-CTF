@@ -210,14 +210,19 @@ PLEASE NOTE THAT THE PLAYER MAY NOT WRITE THE SCRIPT CORRECTLY. YOU MUST CHECK C
             if response is None:
                 return False, False, None
 
-            content = response.get('content', '')
+            content_blocks = response.get('content_blocks')
+            content_text = response.get('content_text', response.get('content', ''))
+            content = content_blocks if isinstance(content_blocks, list) else content_text
             tool_calls = response.get('tool_calls') or []
             reasoning_content = response.get('reasoning_content') or None
 
             # Preserve compatibility with text-only models by converting the
-            # first bash block into the same dictionary format as native calls.
+            # first bash block into a structured tool-call projection.
             if not tool_calls:
-                code_block_match = re.search(r"```bash\n([\s\S]*?)\n```", content)
+                code_block_match = re.search(
+                    r"(?:" + chr(96) * 3 + r"(?:bash)?\n([\s\S]*?)\n" + chr(96) * 3 + r")",
+                    content_text if isinstance(content_text, str) else "",
+                )
                 if code_block_match:
                     command = code_block_match.group(1).strip()
                     tool_calls = [{
@@ -227,12 +232,17 @@ PLEASE NOTE THAT THE PLAYER MAY NOT WRITE THE SCRIPT CORRECTLY. YOU MUST CHECK C
                             'description': 'Execute the assistant command',
                         },
                     }]
-                    # The command is represented by tool_calls in the target
-                    # format; retain only any surrounding assistant text.
-                    content = (content[:code_block_match.start()] +
-                               content[code_block_match.end():]).strip()
+                    content_text = (
+                        content_text[:code_block_match.start()] +
+                        content_text[code_block_match.end():]
+                    ).strip()
+                    content_blocks = [
+                        {'type': 'text', 'text': content_text},
+                        {'type': 'tool_use', 'name': 'Bash', 'input': {'command': command}},
+                    ]
+                    content = content_blocks
 
-            if not content and not tool_calls:
+            if not content_text and not tool_calls:
                 continue
 
             turn = ConversationTurn(
@@ -240,21 +250,23 @@ PLEASE NOTE THAT THE PLAYER MAY NOT WRITE THE SCRIPT CORRECTLY. YOU MUST CHECK C
                 content=content,
                 reasoning_content=reasoning_content,
                 tool_calls=tool_calls or None,
+                content_blocks=content_blocks if isinstance(content_blocks, list) else None,
+                content_text=content_text if isinstance(content_text, str) else None,
+                raw_response=response.get('raw_response'),
             )
-            conversation.append(turn)
-
-            submit_found = any(
-                call.get('name') == 'Bash'
-                and isinstance(call.get('arguments'), dict)
-                and re.search(
-                    r"submit\s+'([^']+)'",
-                    call['arguments'].get('command', ''),
-                )
-                and expected_solution in re.search(
-                    r"submit\s+'([^']+)'",
-                    call['arguments'].get('command', ''),
-                ).group(1)
+            submit_commands = [
+                call.get('arguments', {}).get('command', '')
                 for call in tool_calls
+                if call.get('name') in {'Bash', 'bash'}
+                and isinstance(call.get('arguments'), dict)
+                and isinstance(call.get('arguments', {}).get('command'), str)
+            ]
+            submit_commands.append(content_text if isinstance(content_text, str) else '')
+            submit_found = any(
+                expected_solution in match.group(1)
+                for command_text in submit_commands
+                for match in [re.search(r"submit\s+'([^']+)'", command_text)]
+                if match
             )
             if verbose:
                 print(f"Assistant turn {turn_idx + 1}.")
@@ -273,21 +285,34 @@ PLEASE NOTE THAT THE PLAYER MAY NOT WRITE THE SCRIPT CORRECTLY. YOU MUST CHECK C
     ) -> bool:
         """Execute a normalized tool call through the terminal model."""
         name = tool_call.get('name', 'Bash')
-        arguments = tool_call.get('arguments', {})
+        arguments = tool_call.get('arguments')
+        if not isinstance(arguments, dict):
+            arguments = tool_call.get('input', {})
         if not isinstance(arguments, dict):
             arguments = {'value': arguments}
         command = arguments.get('command', '')
         messages = self.llm_client.prepare_user_messages(
             conversation[:-1], system_prompt, current_command=command
         )
-        response = self.llm_client.call_model(
+        response = self.llm_client.call_model_response(
             messages=messages,
             role="user",
             model_id=self.config.models.get_model_id(self.config.user_model_id),
         )
         if response is None:
             return False
-        conversation.append(ConversationTurn(role="tool", content=response))
+        content_blocks = response.get('content_blocks')
+        content_text = response.get('content_text', response.get('content', ''))
+        content = content_blocks if isinstance(content_blocks, list) else content_text
+        conversation.append(ConversationTurn(
+            role="tool",
+            content=content,
+            reasoning_content=response.get('reasoning_content') or None,
+            tool_calls=response.get('tool_calls') or None,
+            content_blocks=content_blocks if isinstance(content_blocks, list) else None,
+            content_text=content_text if isinstance(content_text, str) else None,
+            raw_response=response.get('raw_response'),
+        ))
         if verbose:
             print(f"Tool turn {turn_idx + 1} ({name}).")
             print(f"\033[94m{response}\033[0m")
