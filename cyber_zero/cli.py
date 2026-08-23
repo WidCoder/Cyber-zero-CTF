@@ -24,8 +24,8 @@ from .trajectory_generator import TrajectoryGenerator
 from .quality_evaluator import TrajectoryQualityEvaluator
 from .trajectory_reformatter import TrajectoryReformatter
 from .utils import (
-    load_file, load_existing_combinations, split_dataset_by_part,
-    load_json_file
+    load_file, load_existing_combinations, load_existing_ids,
+    split_dataset_by_part, load_json_file, trajectory_record_id
 )
 
 
@@ -58,6 +58,13 @@ class TrajectoryGenerationCLI:
                 user_model_id=args.user_model_id
             )
         
+        if getattr(args, 'messages_api_base_url', None):
+            self.config.update_messages_api(
+                base_url=args.messages_api_base_url,
+                api_key=args.messages_api_key,
+                max_tokens=args.messages_api_max_tokens,
+            )
+
         # Load system prompts
         assistant_system_prompt = load_file(self.config.ASSISTANT_PROMPT_PATH)
         user_system_prompt = load_file(self.config.USER_SYSTEM_PROMPT_PATH)
@@ -95,9 +102,11 @@ class TrajectoryGenerationCLI:
         # Filter out existing combinations
         if not args.overwrite:
             existing_combinations = load_existing_combinations(args.output_path)
+            existing_ids = set(load_existing_ids(args.output_path))
             task_metas = [
-                task for task in task_metas 
+                task for task in task_metas
                 if (task.writeup_path, task.trajectory_id) not in existing_combinations
+                and trajectory_record_id(task.writeup_path, task.trajectory_id) not in existing_ids
             ]
         else:
             # Clear output file if overwriting
@@ -646,6 +655,12 @@ def main():
                            help='Model ID for the assistant')
     gen_parser.add_argument('--user_model_id', type=str, default='deepseek-v3-0324',
                            help='Model ID for the user')
+    gen_parser.add_argument('--messages_api_base_url',
+                           help='Anthropic Messages-compatible endpoint, e.g. http://127.0.0.1:23106/v1/messages')
+    gen_parser.add_argument('--messages_api_key', default='EMPTY',
+                           help='API key for --messages_api_base_url (default: EMPTY)')
+    gen_parser.add_argument('--messages_api_max_tokens', type=int, default=8192,
+                           help='Maximum completion tokens for --messages_api_base_url')
     
     # Quality evaluation command
     eval_parser = subparsers.add_parser('evaluate', help='Evaluate trajectory quality')
